@@ -302,6 +302,99 @@ Em compute serverless, a conf `spark.databricks.delta.commitInfo.userMetadata` �
 
 ---
 
+## Radar por edição na planilha + gold genérica + camada semantic
+
+> Mudança proposta por Alexandre (branch `feat/radar-catalogo`), resolvendo as pendências "gold 2019 / célula 19 / rótulos 2019" e "camada semantic por edição".
+
+### Mudanças
+
+* **Radar fora do código** — `config/radar/radar_imdm.xlsx` (mantido pelo especialista): abas fixas `Dimensoes`, `Itens`, `Niveis`, cada linha com `edicao`. Cada edição tem o seu radar, independente das outras (nº de dimensões, itens, códigos do IBGE, pesos e faixas de maturidade). `validar_radar.py` valida e gera os CSVs versionados junto da planilha.
+* **`pipeline/load_radar_config`** (nova task, depois da silver): revalida o radar da edição contra a silver e grava `config.radar_dimensao|item|variavel|pontuacao|nivel` + linha `radar` no ledger (sha256 da planilha).
+* **`silver_to_gold`**: Step 3 lê `config.radar_variavel` (sai a lista fixa de 64 itens); Step 6 genérico por regra com os pontos de `config.radar_pontuacao` (saem os mapas e os códigos fixos; o caso do `mgov05` vira a exceção `NAO_SE_APLICA_SEM_PEDIDO_LAI` declarada na planilha); Step 8 grava **`fact_score_dimensao`** (longa: município × dimensão) e a `fact_imdm_municipio` sem as 5 colunas fixas — IMDM = Σ(peso × score) / Σ peso das dimensões do ano com `entra_no_imdm = sim`, nível pelas faixas da edição; Step 9 com 24 controles, incluindo o recálculo independente do IMDM.
+* **`pipeline/gold_to_semantic`** (nova task): 8 views para as telas do dashboard (`vw_painel_municipio`, `vw_score_dimensao`, `vw_radar_dimensao`, `vw_item_municipio`, `agg_adocao_indicador`, `agg_imdm_porte_regiao`, `vw_auditoria_lgpd`, `agg_qualidade_item`), 12 controles de fechamento com a gold e linha `semantic` no ledger.
+
+### Decisões
+
+* **Célula 19 → Opção A, por construção**: o radar de 2019 simplesmente não tem a dimensão de LGPD (4 dimensões); o IMDM de cada edição é a média das dimensões daquele radar. Dentro de uma edição, dimensão do IMDM sem item válido continua deixando o IMDM nulo (`Sem_Item_Valido`).
+* **Rótulos 2019** (`mgov09` "Sim, por instrumento legal", `mtic29` "Modelo global acessibilidade…") ficam na pontuação de 2019 da planilha — não no código.
+* Supersede a decisão "Radar 2024 como definição estrutural única" (seção "Parametrização da gold multi-edição"): o radar por edição vive como **dados validados**, não como flags no código.
+
+### Evidência (ambiente local Spark com a base MUNIC 2024 — falta rodar no Databricks)
+
+* Gold antiga × gold nova (mesma silver 2024, radar 2024 da planilha): **0 divergências** em `resposta_normalizada`, `classe_preenchimento`, `pontos_obtidos` e `peso_aplicado` nas 2.005.200 linhas da `fact_resposta`; 0 divergências no IMDM, motivo de nulo, nível e nos 5 scores dos 5.570 municípios. QC da gold 24/24; QC da semantic 12/12.
+* Radar alternativo (7 dimensões, LGPD com peso 2, uma dimensão fora do IMDM): gold 24/24 e semantic 12/12 sem alteração de código.
+
+### Operação
+
+* **Uma vez, antes do primeiro run**: `DROP TABLE munic_catalog.gold.fact_imdm_municipio` (o esquema mudou; o upsert recria) e `bundle deploy` (job com as 2 tasks novas).
+
+---
+
+## Revisão 1 do dashboard: semantic em tabelas, rótulos de não-resposta e app mais robusto
+
+> Revisão pedida por Alexandre depois do primeiro deploy do app (tema escuro, lentidão, "Não sabe" zerado em 2019 e um erro na tela Dimensões).
+
+### Mudanças
+
+* **`gold_to_semantic`: as 8 views viram tabelas Delta** (mesmos nomes, mesmas colunas) e entra a **`agg_adocao_uf_porte`** (item × UF × porte × edição, com Σ pontos e Σ peso). Antes, cada acesso ao app refazia no warehouse os joins com a `fact_resposta`, os rankings e as agregações; agora o pipeline calcula uma vez e o app só lê. Uma view antiga de mesmo nome é removida antes da gravação. Controles: 12 → 15 (a tabela nova fecha Σ pontos, Σ peso e Σ municípios com a gold).
+* **`silver_to_gold` (Step 5): "Não sabe" e "Não informou" comparados sem acento e sem caixa**, aceitando variações de redação entre edições (`Não sabe informar`, `Não sabe`, `Não soube informar`). `Recusa` e `-` continuam com comparação exata: a Recusa é o invariante contado desde a bronze e conferido no Step 9 (uma primeira versão tolerante também para Recusa reprovou o controle "Recusa preservada" em 2019). `resposta_normalizada` passa a derivar da classe. Um AVISO lista respostas que ficaram como `Valida` mas começam como rótulo de não-resposta.
+* **App** (`apps/imdm_dashboard`):
+  * Correção do erro da tela Dimensões: com uma UF escolhida, o ranking por município fazia um `merge` que duplicava a coluna `nome` (`KeyError: 'nome'`) — quebrava em qualquer UF.
+  * Filtros com chave própria (`f_*`) e cliques aplicados no início da execução seguinte; o clique no ranking não se repete em loop; seletor de dimensão sempre com uma opção marcada; filtros sem município (ex.: DF + porte pequeno) mostram aviso em vez de gráficos quebrados; divisões por zero e valores nulos tratados.
+  * Leitura das tabelas da abertura em paralelo, cache de 12 h com botão "Recarregar dados", reconexão automática se a sessão do warehouse expirar, tempo de cada leitura nos Logs do app (`[dados]`). Se a `agg_adocao_uf_porte` ainda não existir, o app agrega a `vw_item_municipio` como antes.
+  * Tema claro e escuro (menu ⋮); cores dos gráficos legíveis nos dois.
+  * `use_container_width` (descontinuado) trocado por `width`; versões das dependências fixadas na testada (Streamlit 1.67.0).
+  * "Não sabe" zerado numa edição vira mensagem, e não um gráfico de barras vazias.
+  * `tests/test_app.py`: abre as 4 telas com todas as combinações de edição × região × UF × porte, municípios-limite e cada dimensão.
+
+### Evidência (ambiente local)
+
+* Gold antes × depois da mudança de classificação (silver 2024): **0 divergências** nas 2.005.200 linhas da `fact_resposta`, nos 5.570 IMDM e nos 27.850 scores de dimensão.
+* Semantic em tabelas × views anteriores: conteúdo idêntico nas 8 (diferença só de arredondamento em `soma_imdm`, ~1e-10); QC 15/15.
+* App: app antigo com UF escolhida na tela Dimensões → 360 de 360 combinações com erro; app novo → 0 erros em 3.285 combinações (2024 real + 2019 sintética com 4 dimensões e sem "Não sabe").
+
+### Leitura do "Não sabe" em 2019
+
+A consulta na `fact_resposta` 2019 não mostrou nenhum rótulo de "não sabe" entre as respostas mais frequentes. Com a classificação tolerante, se a edição tiver outra redação, ela passa a ser contada; se continuar 0%, é porque a MUNIC 2019 não tem essa opção nas variáveis do radar.
+
+### Operação
+
+* Pull + rodar o job (ou só a task `gold_to_semantic`) uma vez: as views são trocadas por tabelas automaticamente. Para a classificação nova valer em 2019, rodar o job com `reference_year = 2019`.
+* Deploy do bundle e Deploy do app (o app novo pede a tabela `agg_adocao_uf_porte`, mas funciona sem ela).
+
+---
+
+## Vários radares (metodologias) calculados lado a lado
+
+> Pedido de Alexandre: permitir mais de um radar definido pelo especialista e escolher no dashboard qual ver. Regra de negócio: **um radar é sempre um pacote com todas as edições** (Radar A = 2019 + 2024, Radar B = 2019 + 2024), nunca um radar por ano. Sem tela de envio de planilha nem editor no app (o foco do projeto é outro); o fluxo continua planilha → validar → commit → job.
+
+### Mudanças
+
+* **Planilha:** aba nova `Radares` (`radar`, `nome`, `descricao`, `padrao`) e coluna `radar` nas abas Dimensoes, Itens e Niveis. O radar que existia virou o **Radar A** (padrão), sem mudança de conteúdo.
+* **`validar_radar.py`:** valida cada radar × edição com as regras de antes e acrescenta: códigos de radar válidos e únicos, exatamente um padrão, toda linha com radar cadastrado (com sugestão para erro de digitação) e **todo radar com todas as edições** nas três abas. Gera `radares.csv` e a coluna `radar` nos CSVs.
+* **`load_radar_config`:** grava `config.radares` e a coluna `radar` em `config.radar_*`; o ledger `radar` passa a somar os itens de todos os radares da edição.
+* **`silver_to_gold`:**
+  * `fact_resposta` e `dim_indicador` não dependem mais do radar: saem `pontos_obtidos`/`peso_aplicado` da fato e `dimensao_imdm`/`item_imdm`/`peso_indicador`/`regra_pontuacao` da dimensão (a parametrização já vive em `config.radar_variavel`). O "não se aplica" da LAI deixou de zerar a `resposta_normalizada` (fica marcado na tabela de pontos, com peso NULL).
+  * **`fact_pontos_item`** (nova): radar × município × item, com âncora, regra, pontos e peso — mesma lógica por regra de antes, calculada com um `explode` por radar.
+  * `fact_score_dimensao` e `fact_imdm_municipio` ganham `radar` na chave. A recusa formal continua valendo por município (para todos os radares).
+  * As tabelas por radar apagam as linhas da edição antes de regravar (`limpar_edicao`), para não deixar órfão um radar, item ou dimensão que saiu da planilha.
+  * Controles: os de respostas uma vez; os de pontos, scores e IMDM **por radar** (29 com um radar, 46 com dois).
+* **`gold_to_semantic`:** coluna `radar` em todas as tabelas que dependem da metodologia (rankings particionados por radar) e tabela nova `vw_radares` para o seletor; `vw_auditoria_lgpd` não muda. Controles por radar.
+* **App:** seletor **Radar** no topo da barra lateral (abre no padrão, mostra a descrição); todas as telas filtram pelo radar; a tela Qualidade lista os radares cadastrados. Funciona também com a semantic antiga (sem `radar`), tratando tudo como Radar A.
+
+### Evidência (ambiente local, silver 2024)
+
+* **Radar A = versão anterior:** 0 divergências em `fact_score_dimensao` (27.850), `fact_imdm_municipio` (5.570, exceto o hash da planilha, que mudou), pontos e peso de cada âncora (354.132) e respostas/classes da `fact_resposta` (2.005.200). Semantic do Radar A idêntica à anterior (diferença só de arredondamento de float).
+* **Dois radares** (B de teste: LGPD com peso 2, Controle fora do IMDM, "Serviços" renomeado e 3 níveis): gold 46/46 e semantic 33/33 controles.
+* **Validador:** casos de erro conferidos (radar sem 2019, radar sem uma aba, código digitado errado, dois padrões, dimensão removida com itens apontando para ela).
+* **App:** teste de telas × filtros com 2 radares × 2 edições sem erro.
+
+### Operação (uma vez)
+
+O formato das tabelas da gold muda. Antes do primeiro run: `DROP TABLE` de `gold.dim_indicador`, `gold.fact_resposta`, `gold.fact_score_dimensao` e `gold.fact_imdm_municipio`; depois, rodar o job para 2024 e para 2019 (ou o `job_munic_full_refresh`). `config` e `semantic` se regravam sozinhas.
+
+---
+
 ## Pendências da branch
 
 * ~~Silver 2019~~ **RESOLVIDO no re-run do zero** (seção “Re-run do zero”): o fail-fast 7/7 passou contra o contrato da bronze 2019 (307 indicadores / 610 recusas).
