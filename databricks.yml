@@ -19,3 +19,6 @@ variables:
 
 # Target único (default) por enquanto. Quando houver ambiente de produção,
 # adicione targets abaixo (ex.: prod com mode: production e run_as próprio).
+targets:
+  default:
+    default: true

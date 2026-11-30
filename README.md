@@ -45,7 +45,7 @@ Além dos controles implementados em código, a própria plataforma já fornece 
 
 ## Arquitetura do Pipeline e Orquestração
 
-O fluxo analítico segue a arquitetura Medallion (landing → bronze → silver → gold); as cinco etapas são orquestradas pelo job `job_munic_pipeline` no Databricks Jobs — definido como código no Declarative Automation Bundle do repo (`databricks.yml` + `resources/job_munic_pipeline.yml`) e criado/atualizado com `databricks bundle deploy`, com a edição processada escolhida pelo parâmetro `reference_year` (default 2024). Para processar todas as edições de uma vez, o orquestrador opcional `job_munic_full_refresh` (mesmo bundle) roda o pipeline completo para cada edição registrada em `munic_source_url_map` — uma por vez, em sequência. A explicação detalhada de operação (deploy, parâmetro, multi-edicao) está em `resources/README.md`. A camada semântica é o próximo passo:
+O fluxo analítico segue a arquitetura Medallion (landing → bronze → silver → gold → semantic); as **sete etapas** são orquestradas pelo job `job_munic_pipeline` no Databricks Jobs — definido como código no Declarative Automation Bundle do repo (`databricks.yml` + `resources/*.yml`) e criado/atualizado com `databricks bundle deploy`, com a edição processada escolhida pelo parâmetro `reference_year` (default 2024). A configuração do **Radar IMDM** (dimensões, itens, pesos, regras e níveis — por edição e por radar) vive na planilha `config/radar/radar_imdm.xlsx`, validada e carregada pela task `load_radar_config`. O app **`imdm_dashboard`** (Databricks Apps) consome a camada semantic pelo SQL warehouse. Para processar todas as edições de uma vez, o orquestrador opcional `job_munic_full_refresh` (mesmo bundle) roda o pipeline completo para cada edição registrada em `munic_source_url_map` — uma por vez, em sequência. A explicação detalhada de operação (deploy, parâmetro, multi-edicao, app e grants) está em `resources/README.md`:
 
 ```text
  ┌─────────────────────────┐
@@ -72,17 +72,38 @@ O fluxo analítico segue a arquitetura Medallion (landing → bronze → silver 
  └────────────┬────────────┘
               │
  ┌────────────▼──────────────┐
- │ silver_to_gold_task       │  Etapa 3: modelo dimensional, Radar IMDM e pontuação
- │ [pipeline/silver_to_gold] │  ➔ gold.dim_municipio | gold.dim_indicador (360 variáveis)
- │                           │  ➔ gold.fact_resposta (2.005.200 linhas) | gold.fact_imdm_municipio
+ │ silver_to_gold_task       │  Etapa 3: modelo dimensional e pontuação multi-radar
+ │ [pipeline/silver_to_gold] │  ➔ gold.dim_municipio | gold.dim_indicador | gold.fact_resposta
+ │                           │  ➔ gold.fact_pontos_item | gold.fact_score_dimensao | gold.fact_imdm_municipio
  └────────────┬──────────────┘
               │
+ ┌────────────▼────────────┐
+ │ load_radar_config_task  │  Radar IMDM da edição (planilha config/radar) → config.radar_*
+ │ [load_radar_config]     │  Dimensões, itens, pesos, regras e níveis — por edição e por radar
+ └────────────┬────────────┘
+              │
  ┌────────────▼──────────────────┐
- │ gold_to_semantic (planejado)  │  Camada semântica para BI 
- │ [gold_to_semantic]            │  ➔ semantic.vw_painel_municipio | semantic.agg_imdm_porte_regiao
- │                               │  ➔ semantic.agg_adocao_indicador | semantic.vw_auditoria_lgpd
+ │ gold_to_semantic_task         │  Camada semântica em tabelas Delta para o BI
+ │ [gold_to_semantic]            │  ➔ semantic.vw_painel_municipio | semantic.vw_score_dimensao | semantic.vw_radares
+ │                               │  ➔ semantic.agg_adocao_indicador | semantic.agg_imdm_porte_regiao
+ │                               │  ➔ semantic.agg_qualidade_item | semantic.vw_auditoria_lgpd
  └───────────────────────────────┘
 ```
+
+---
+
+## Quickstart (do zero ao dashboard)
+
+Pré-requisitos: workspace Databricks com Unity Catalog, permissão de criar objetos no catálogo `munic_catalog` e o repo clonado como pasta Git em `/Workspace/Users/<vc>/governanca-munic-databricks`.
+
+1. **Setup do ambiente** — abra `environment/env_setup_scripts` e rode tudo: cria catálogo, schemas, o Volume de landing e (se o app já existir) os grants da semantic para o SP dele;
+2. **Deploy do bundle** — abra `databricks.yml` → painel **Deployments** → **Deploy** (target `default`): cria/atualiza o job `job_munic_pipeline`, o orquestrador `job_munic_full_refresh` e o app `imdm-dashboard`;
+3. **Rodar o pipeline** — página do job → **Run now** com o `reference_year` da edição (ex.: 2024): a DAG inteira roda (ingestão → bronze → qualidade → silver → radar → gold → semantic);
+4. **Abrir o app** — página do app `imdm-dashboard` → **Start** (o primeiro start publica o código) → abra a URL; seletor de **radar** e de **edição** na barra lateral;
+5. **Permissões** — quem **acessa** o app não precisa de grant nos dados (o app consulta como o SP dele); os grants são aplicados pela célula em `env_setup_scripts` (uma vez por workspace — ver `resources/README.md`);
+6. **Reprocessos e edições** — re-rodar é idempotente (MERGE por edição, regido pelo ledger `pipeline_manifest`); trocar de edição = **Run now** com outro `reference_year`; publicar uma edição nova do IBGE = 1 linha em `munic_source_url_map` (`environment/env_variables`) + deploy. Edições precisam das abas **TIC e GOV** além do dicionário (decisão revisável — ver `docs/decisoes/feat_multi_edicao.md`).
+
+Operação detalhada (regras de deploy, Repair Run, multi-edicao, app e grants): `resources/README.md`.
 
 ---
 
@@ -96,10 +117,18 @@ governanca-munic-databricks/
 │
 ├── databricks.yml                     # Declarative Automation Bundle (fonte da verdade do job)
 ├── resources/
-│   ├── job_munic_pipeline.yml         # Definição do job: 5 tarefas, DAG e parâmetro reference_year
+│   ├── job_munic_pipeline.yml         # Definição do job: 7 tarefas, DAG e parâmetro reference_year
 │   ├── job_munic_full_refresh.yml     # Orquestrador opcional: pipeline completo por edição do mapa, em sequência
-│   └── README.md                      # Operação do job (deploy, parâmetro, multi-edicao)
+│   ├── app_imdm_dashboard.yml         # Recurso do app imdm-dashboard (Databricks Apps, código em apps/)
+│   └── README.md                      # Operação do job e do app (deploy, parâmetro, multi-edicao, grants)
 │
+├── config/radar/                      # Radar IMDM — fonte da verdade de negócio (planilha do especialista)
+│   ├── radar_imdm.xlsx                # Abas Dimensoes, Itens, Niveis e Radares — por edição e por radar
+│   ├── validar_radar.py               # Valida a planilha e gera os CSVs versionados (csv/)
+│   └── README.md                      # Como editar e validar o radar
+│
+├── apps/
+│   └── imdm_dashboard/                # App do dashboard (Streamlit): lê munic_catalog.semantic via warehouse
 ├── environment/                     # Configuração compartilhada — carregada via %run
 │   ├── env_variables                # Catálogo/schemas, ano de referência e fontes por edição
 │   ├── env_functions                # Hub: %run dos módulos abaixo
@@ -108,10 +137,12 @@ governanca-munic-databricks/
 │
 ├── pipeline/                        # Camadas Medallion — execução em ordem
 │   ├── ingest_to_landing            # Etapa 1: download do XLSX oficial → Volume landing
-│   ├── landing_to_bronze            # Etapa 1: XLSX → tabelas Delta brutas + dicionário
+│   ├── landing_to_bronze            # Etapa 1: XLSX → tabelas Delta brutas + dicionário (exige dicionário + TIC + GOV)
 │   ├── bronze_to_silver             # Etapa 2/3: higienização, ajustes para etapa 3 (6 estados) e consolidação
 │   ├── bronze_quality_profiling     # Etapa 2: perfilamento das variáveis por edição → tabelas gold.dq_*
-│   ├── silver_to_gold               # Etapa 3: modelo dimensional, Radar IMDM e pontuação
+│   ├── load_radar_config            # Etapa 3: planilha do radar validada → config.radar_* (por edição e por radar)
+│   ├── silver_to_gold               # Etapa 3: modelo dimensional e pontuação multi-radar (lê config.radar_*)
+│   ├── gold_to_semantic             # Etapa 4: camada semântica em tabelas Delta para o app
 │   └── list_editions                # Task do orquestrador: edições = chaves de munic_source_url_map (env_variables)
 │
 ├── exploration/                     # Análises exploratórias (fora do pipeline oficial)
@@ -145,8 +176,8 @@ Cada etapa possui **três evidências complementares**, permitindo avaliar o doc
 | :--- | :--- | :--- | :--- |
 | **Etapa 1** — Ingestão e Bronze | `docs/entregas/ProjetoFinal_Etapa1.pdf` | `pipeline/ingest_to_landing`, `pipeline/landing_to_bronze`, `environment/` | Volume `landing.raw_files` e `bronze.munic_raw_*` |
 | **Etapa 2** — Qualidade e Silver | `docs/entregas/ProjetoFinal_Etapa2.pdf` | `pipeline/bronze_quality_profiling`, `pipeline/bronze_to_silver`, `exploration/` | `gold.dq_*` e `silver.munic_clean_*` |
-| **Etapa 3** — Gold dimensional e IMDM | Os próprios arquivos `.md`: `docs/arquitetura/gold_dimensional_model.md` e `docs/negocio/radar_imdm.md` | `pipeline/silver_to_gold` (+ Ajuste 1 em `bronze_to_silver`) | `gold.dim_municipio`, `gold.dim_indicador`, `gold.fact_resposta`, `gold.fact_imdm_municipio` |
-| **Etapa 4** (planejada) — Camada semântica | — | Notebook `gold_to_semantic` (Seção 5 do spec); a multi-edição já está implementada (jobs no bundle + orquestrador — ver `resources/README.md` e `docs/decisoes/feat_multi_edicao.md`) | `munic_catalog.semantic` |
+| **Etapa 3** — Gold dimensional e IMDM | Os próprios arquivos `.md`: `docs/arquitetura/gold_dimensional_model.md` e `docs/negocio/radar_imdm.md` (+ planilha `config/radar/`) | `pipeline/silver_to_gold` multi-radar (+ `load_radar_config`; Ajuste 1 em `bronze_to_silver`) | `gold.dim_municipio`, `gold.dim_indicador`, `gold.fact_resposta`, `gold.fact_pontos_item`, `gold.fact_score_dimensao`, `gold.fact_imdm_municipio`, `config.radar_*` |
+| **Etapa 4** — Camada semântica e app | `docs/decisoes/feat_multi_edicao.md` (seções semantic, revisão 1 do dashboard e vários radares) | `pipeline/gold_to_semantic` + app `apps/imdm_dashboard` (deployado via `resources/app_imdm_dashboard.yml`) | `munic_catalog.semantic.*` (tabelas Delta) servindo o app `imdm-dashboard` |
 
 ---
 

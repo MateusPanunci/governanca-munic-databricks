@@ -1,4 +1,4 @@
-# resources/ — Definição e operação do job MUNIC
+# resources/ — Definição e operação do job e do app MUNIC
 
 Aqui vive a **fonte da verdade** do job do pipeline, como código do Declarative
 Automation Bundle (DAB): edita-se aqui (ou em PR) e o `bundle deploy` atualiza o
@@ -6,11 +6,15 @@ job no workspace.
 
 ## Arquivos
 
-* `job_munic_pipeline.yml` — o job `job_munic_pipeline`: as 5 tarefas, a DAG e o
-  parâmetro de edição. Referenciado pelo `databricks.yml` na raiz (include `resources/*.yml`).
+* `job_munic_pipeline.yml` — o job `job_munic_pipeline`: as 7 tarefas (ingestão → bronze →
+  qualidade → silver → radar → gold → semantic), a DAG e o parâmetro de edição. Referenciado
+  pelo `databricks.yml` na raiz (include `resources/*.yml`).
 * `job_munic_full_refresh.yml` — orquestrador OPCIONAL multi-edicao (`for_each`): detecta
   as edições registradas em `munic_source_url_map` (via task `list_editions`, notebook
   `pipeline/list_editions`) e roda o pipeline completo para cada ano, em sequência.
+* `app_imdm_dashboard.yml` — o app `imdm-dashboard` (Databricks Apps): código fonte em
+  `apps/imdm_dashboard` (Streamlit), lê `munic_catalog.semantic` via SQL warehouse.
+  Implantado pelo mesmo `bundle deploy`; operação (Start/Stop, logs) na página do app.
 
 ## Fluxo de trabalho
 
@@ -103,8 +107,41 @@ edição tivesse tabela própria, paralelo seria possível; o custo seria outro 
 * **Idempotência:** MERGE por `ano_edicao` + replaceWhere, regido pelo ledger `pipeline_manifest` (a gold só roda com silver + dq_* da edição prontas). Rodar de novo não duplica dados.
 * **UI_LOCKED:** o job implantado não é editável pela UI — mudanças nascem no repo (PR) e se propagam por deploy.
 
+### Permissões do app (semantic)
+
+**SP = *service principal* (entidade de serviço):** identidade de **aplicação** no
+Databricks — não é uma pessoa; tem id próprio (*application id*), permissões
+próprias e é criada automaticamente junto com o app. É o "usuário do aplicativo":
+as consultas do app ao warehouse saem do SP, não de quem está navegando.
+
+O app `imdm-dashboard` consulta o warehouse com a identidade do **próprio app**
+(SP criado junto com ele) — quem **acessa** o app não precisa de grant nos dados. O SP precisa de leitura em `munic_catalog.semantic`
+(`USE CATALOG` + `USE SCHEMA` + `SELECT`), **uma vez por workspace**; o SP
+sobrevive a deploys (`bundle deploy` não recria a identidade; nasce nova só se o
+app for recriado do zero — aí re-execute a célula de grants).
+
+Os grants são aplicados pela célula **"Permissões do app do dashboard (semantic)"**
+do notebook `environment/env_setup_scripts`: ela resolve o SP pelo nome do app e
+aplica os grants idempotentes; se o app ainda não existir, emite **AVISO** e o run
+segue (re-execute após o primeiro `bundle deploy`). Equivalente manual, com o
+application id do SP (visível na página do app, seção App resources):
+
+```sql
+GRANT USE CATALOG ON CATALOG munic_catalog TO `<application_id_do_sp>`;
+GRANT USE SCHEMA ON SCHEMA munic_catalog.semantic TO `<application_id_do_sp>`;
+GRANT SELECT ON SCHEMA munic_catalog.semantic TO `<application_id_do_sp>`;
+```
+
 ## Estado
 
-* Jobs do bundle implantados e validados: `job_munic_pipeline` (id 942686881595863) e
-  orquestrador `job_munic_full_refresh` (id 990310545519445).
-* Job antigo criado pela UI (id 504984352586216) descontinuado e excluído.
+* Jobs do bundle implantados e validados: `job_munic_pipeline` (pipeline) e
+  `job_munic_full_refresh` (orquestrador) — os ids numéricos variam por workspace, a
+  referência estável é o nome definido no bundle.
+* Job antigo criado pela UI descontinuado e excluído.
+* **Pipeline multi-radar executado no Databricks (30/11/2026)** para as edições **2024 e
+  2019**: `config.radar_*`, gold multi-radar (`fact_pontos_item`, `fact_score_dimensao`,
+  `fact_imdm_municipio` por radar) e semantic em tabelas Delta — controles da gold no
+  ledger: 46/46 (2024) e 45/45 (2019).
+* **App `imdm-dashboard` implantado e rodando**, lendo `munic_catalog.semantic` pelo SQL
+  warehouse; grants de leitura do SP do app aplicados (seção "Permissões do app (semantic)"
+  acima; célula em `environment/env_setup_scripts`).

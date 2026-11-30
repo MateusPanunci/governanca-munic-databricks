@@ -397,7 +397,14 @@ O formato das tabelas da gold muda. Antes do primeiro run: `DROP TABLE` de `gold
 
 ---
 
-## Limitação documentada: edições sem TIC ou sem GOV são barradas
+## Decisão documentada (revisável): edições precisam de TIC e GOV
+
+> **Escopo do projeto (intenção principal):** o desenho atual assume municípios com os blocos
+> **TIC e GOV simultaneamente** — é a premissa das edições 2019 e 2024 e a base do Radar IMDM
+> (as dimensões combinam MTIC + MGOV). A exigência abaixo é uma **decisão consciente e
+> reversível**, não uma restrição permanente do produto: os blocos temáticos da MUNIC giram
+> entre edições e, se um trabalho futuro precisar processar edições com apenas um dos blocos,
+> o caminho de generalização já está desenhado no fim desta seção.
 
 ### O barramento hoje
 
@@ -410,7 +417,7 @@ O formato das tabelas da gold muda. Antes do primeiro run: `DROP TABLE` de `gold
 * Silver: os indicadores dos dois blocos são combinados por **inner join** em `cod_munic` — uma edição com só um bloco produziria **0 linhas silenciosamente** no join, pior que o aborto na detecção.
 * Radar: as dimensões das edições já cadastradas combinam MTIC + MGOV.
 
-### Por que barrar cedo é o correto no contrato atual (e o caminho futuro)
+### Por que barrar cedo hoje — e como revisar no futuro
 
 * Os blocos temáticos da MUNIC **giram entre edições** (o bloco de TIC não é aplicado todos os anos) — uma edição só-TIC ou só-GOV é caso real de uso futuro, não hipotético.
 * Relaxar apenas a detecção deslocaria a falha para um join vazio e **silencioso** na silver: o fail-fast na porta é o comportamento seguro enquanto o contrato exigir os dois blocos.
@@ -427,7 +434,12 @@ O formato das tabelas da gold muda. Antes do primeiro run: `DROP TABLE` de `gold
 * ~~Varredura de "FAIL" no `bronze_quality_profiling`~~ **RESOLVIDO** — varredura aplicada ao profiling (mesma deprecicação dos demais notebooks: "interrompe o run (fail-fast)").
 * ~~`reference_year` em 2024 — religar para 2019 ao retomar a gold~~ **RESOLVIDO**: rodar qualquer edição deixou de ser pendência de retomada — o job roda por edição (`reference_year`) e o `job_munic_full_refresh` varre todas as registradas no mapa.
 
-> Nenhuma pendência de desenvolvimento aberta. Restam apenas os **passos operacionais de uma vez** das seções “Operação”: `DROP TABLE` das tabelas da gold com esquema mudado (`dim_indicador`, `fact_resposta`, `fact_score_dimensao`, `fact_imdm_municipio`), `bundle deploy` (tasks novas) e os runs 2024/2019 — a gold multi-radar foi validada em Spark local e ainda não rodou no Databricks (o catálogo segue no esquema anterior).
+> Nenhuma pendência de desenvolvimento aberta. Os **passos operacionais de uma vez** foram
+> executados (30/11/2026): `DROP TABLE` das 4 tabelas da gold com esquema mudado,
+> `bundle deploy` com as tasks novas e os runs de 2024 e 2019. O catálogo agora roda a gold
+> multi-radar e a semantic no Databricks (controles da gold no ledger: 46/46 em 2024 e 45/45
+> em 2019), e o app `imdm-dashboard` está implantado e servindo `munic_catalog.semantic`
+> (com os grants do SP do app — célula em `environment/env_setup_scripts`).
 
 ## Commits da branch
 
