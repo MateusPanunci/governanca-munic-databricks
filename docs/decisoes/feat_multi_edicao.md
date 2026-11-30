@@ -1,6 +1,6 @@
 # Relatório de decisões e mudanças — branch `feat/multi-edicao`
 
-> **Documento vivo (parcial)** — cobre TODO o trabalho da branch `feat/multi-edicao`, do primeiro commit `4dbb042` até o fechamento da funcionalidade (silver/gold multi-edição completas).
+> **Documento fechado** — cobre todo o trabalho da branch `feat/multi-edicao` (do primeiro commit `4dbb042` ao fechamento) e o desdobramento do radar na `feat/radar-catalogo`; as pendências da branch estão encerradas na seção final.
 >
 > Fontes: sessões de trabalho com o agente (com evidências verificadas), `git diff main..HEAD` + árvore de trabalho, e histórico da conversa do grupo.
 
@@ -243,7 +243,7 @@ Em compute serverless, a conf `spark.databricks.delta.commitInfo.userMetadata` �
 
 ## Parametrização da gold multi-edição (Step 6 + QC do Step 9)
 
-> Mudanças pós-`aff8eed` no `pipeline/silver_to_gold`, validadas na edição 2024 e **ainda não commitadas**. Preparam a gold para rodar por edição; a decisão pendente da célula 19 está no fim da seção.
+> Mudanças do commit `6e295b4` no `pipeline/silver_to_gold`, validadas na edição 2024. Preparam a gold para rodar por edição; a decisão da célula 19 (resolvida) está no fim da seção.
 
 ### Mudanças
 
@@ -270,7 +270,9 @@ Em compute serverless, a conf `spark.databricks.delta.commitInfo.userMetadata` �
 * O QC reprova e interrompe o run: "IMDM NULL = municípios com Recusa" (5570 vs 2) e "municípios válidos" (0 vs 5568) FAIL; o check "scores dentro de [0, 100]" em seguida estoura com 0 linhas válidas (min/max = None) — a linha `gold` do ledger NÃO é gravada. Recuperação por re-run após a decisão (MERGE idempotente por chave).
 * **Rótulos divergentes 2019 já identificados** (os AVISOs do Step 6 listam ao rodar): `mgov09` — 2019 usa 'Sim, **por** instrumento legal' vs 2024 'Sim, **instituída por** instrumento legal' (é o nível pleno — sem mapeamento pontuaria 0.0 silencioso); `mtic29` — 2019 'Modelo global acessibilidade digital (WCAG/WAI)' vs 2024 'Modelo global **de** acessibilidade digital (WCAG/WAI)'. `mtic10` já bate 100% com o mapa explícito.
 
-### DECISÃO PENDENTE (dono do radar multi-ano): IMDM em edição com dimensão ausente (célula 19)
+### DECISÃO RESOLVIDA — IMDM em edição com dimensão ausente (célula 19): Opção A, por construção
+
+> Resolvida com o radar por edição na planilha (seção “Radar por edição na planilha”): cada edição tem só as dimensões do seu radar — a 2019 nasce sem a LGPD. O registro das opções abaixo fica como histórico da decisão.
 
 * **Opção A — média das dimensões presentes (sugerida)**: IMDM = soma dos scores não-nulos ÷ nº de dimensões pontuadas do município. Mesma filosofia do denominador efetivo já usada no nível de item/dimensão; penalizar por dimensão que o IBGE não perguntou mede o questionário, não o município. Sem impacto em 2024 (todo município válido tem as 5 dimensões pontuadas — validável por diff contra a tabela persistida).
 * **Opção B — manter a média das 5**: IMDM NULL quando falta dimensão. Preserva a definição estrita; entrega 2019 sem índice global (apenas scores por dimensão).
@@ -395,13 +397,37 @@ O formato das tabelas da gold muda. Antes do primeiro run: `DROP TABLE` de `gold
 
 ---
 
-## Pendências da branch
+## Limitação documentada: edições sem TIC ou sem GOV são barradas
+
+### O barramento hoje
+
+* `detect_munic_sheets` (`modulos/deteccao`) exige **match único de cada aba individualmente** — dicionário, TIC (`info`) e GOV (`gov`). Basta uma delas ausente (ou ambígua) para interromper o `landing_to_bronze` com instrução, **antes de qualquer escrita**.
+* O escape `munic_sheet_overrides` resolve **ambiguidade/renome** (duas abas parecidas), não **ausência**: não há como apontar para uma aba que não existe no XLSX.
+
+### Onde mais o pipeline presume os dois blocos
+
+* Contrato da bronze: 3 tabelas por edição (`munic_raw_info_data`, `munic_raw_gov_data`, `munic_raw_dict`).
+* Silver: os indicadores dos dois blocos são combinados por **inner join** em `cod_munic` — uma edição com só um bloco produziria **0 linhas silenciosamente** no join, pior que o aborto na detecção.
+* Radar: as dimensões das edições já cadastradas combinam MTIC + MGOV.
+
+### Por que barrar cedo é o correto no contrato atual (e o caminho futuro)
+
+* Os blocos temáticos da MUNIC **giram entre edições** (o bloco de TIC não é aplicado todos os anos) — uma edição só-TIC ou só-GOV é caso real de uso futuro, não hipotético.
+* Relaxar apenas a detecção deslocaria a falha para um join vazio e **silencioso** na silver: o fail-fast na porta é o comportamento seguro enquanto o contrato exigir os dois blocos.
+* Generalizar é mudança **estrutural**, não configuração: detecção e contrato por bloco presente na edição, join da silver apenas entre os blocos existentes, e o **dicionário como única aba obrigatória invariante** (+ ao menos um bloco temático).
+* O radar por edição na planilha já deixou a gold genérica (as dimensões de cada edição vêm da planilha) — a evolução futura se concentra na bronze/silver.
+
+---
+
+## Pendências da branch — encerradas
 
 * ~~Silver 2019~~ **RESOLVIDO no re-run do zero** (seção “Re-run do zero”): o fail-fast 7/7 passou contra o contrato da bronze 2019 (307 indicadores / 610 recusas).
 * ~~Re-run do zero do pipeline (destrutivo: apaga as 14 tabelas)~~ **EXECUTADO** (confirmação do usuário, 14/11/2026) — seção “Re-run do zero” acima.
-* **Reconstrução da gold** (as dq_* já foram recriadas nas duas edições): 2024 rodada e revalidada 21/21 após a parametrização (seção “Parametrização da gold multi-edição”); a 2019 depende da **decisão da célula 19** (IMDM em edição com dimensão ausente) e do mapeamento dos rótulos divergentes 2019 (`mgov09`, `mtic29`); camada semantic por edição.
+* ~~Reconstrução da gold e camada semantic por edição~~ **RESOLVIDO com o radar na planilha** (seções “Radar por edição na planilha” e “Vários radares”): a célula 19 virou a Opção A por construção (cada edição tem só as dimensões do seu radar); os rótulos divergentes 2019 (`mgov09`, `mtic29`) passaram a viver na pontuação da planilha da edição; a `gold_to_semantic` entregou a camada por edição (8 tabelas, depois com `radar`). A 2024 segue validada: 0 divergências contra a gold anterior, QC 24/24 e semantic 12/12 (46/46 e 33/33 com dois radares).
 * ~~Varredura de "FAIL" no `bronze_quality_profiling`~~ **RESOLVIDO** — varredura aplicada ao profiling (mesma deprecicação dos demais notebooks: "interrompe o run (fail-fast)").
-* reference_year está em 2024 - religar para 2019 ao retomar a gold 2019 (silver das duas edições já está carregada).
+* ~~`reference_year` em 2024 — religar para 2019 ao retomar a gold~~ **RESOLVIDO**: rodar qualquer edição deixou de ser pendência de retomada — o job roda por edição (`reference_year`) e o `job_munic_full_refresh` varre todas as registradas no mapa.
+
+> Nenhuma pendência de desenvolvimento aberta. Restam apenas os **passos operacionais de uma vez** das seções “Operação”: `DROP TABLE` das tabelas da gold com esquema mudado (`dim_indicador`, `fact_resposta`, `fact_score_dimensao`, `fact_imdm_municipio`), `bundle deploy` (tasks novas) e os runs 2024/2019 — a gold multi-radar foi validada em Spark local e ainda não rodou no Databricks (o catálogo segue no esquema anterior).
 
 ## Commits da branch
 
